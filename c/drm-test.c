@@ -32,15 +32,27 @@ static const struct mode_def modes[] = {
 	{ "1080p30", 1920, 1080,  74250, 2008, 2052, 2200, 1084, 1089, 1125, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
 	{ "1080p25", 1920, 1080,  74250, 2448, 2492, 2640, 1084, 1089, 1125, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
 
-	{ "720p60",  1280,  720,  74250, 1390, 1430, 1650,  725,  730,  750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
-	{ "720p50",  1280,  720,  74250, 1720, 1760, 1980,  725,  730,  750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
-	{ "720p30",  1280,  720,  37125, 1390, 1430, 1650,  725,  730,  750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
-	{ "720p25",  1280,  720,  37125, 1720, 1760, 1980,  725,  730,  750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "720p60", 1280, 720, 74250, 1390, 1430, 1650, 725, 730, 750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "720p50", 1280, 720, 74250, 1720, 1760, 1980, 725, 730, 750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "720p30", 1280, 720, 37125, 1390, 1430, 1650, 725, 730, 750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "720p25", 1280, 720, 37125, 1720, 1760, 1980, 725, 730, 750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
 
-	{ "480p60",   720,  480,  27000,  736,  798,  858,  489,  495,  525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
-	{ "480p50",   720,  480,  22500,  736,  798,  858,  489,  495,  525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
-	{ "480p30",   720,  480,  13500,  736,  798,  858,  489,  495,  525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
-	{ "480p25",   720,  480,  11250,  736,  798,  858,  489,  495,  525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
+	{ "480p60", 720, 480, 27000, 736, 798, 858, 489, 495, 525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
+	{ "480p50", 720, 480, 22500, 736, 798, 858, 489, 495, 525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
+	{ "480p30", 720, 480, 13500, 736, 798, 858, 489, 495, 525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
+	{ "480p25", 720, 480, 11250, 736, 798, 858, 489, 495, 525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
+};
+
+enum pattern_type {
+	PATTERN_BARS,
+	PATTERN_GRAY,
+	PATTERN_CHECKER,
+	PATTERN_GRID,
+	PATTERN_GRADIENT
+};
+
+static const char *pattern_names[] = {
+	"bars", "gray", "checker", "grid", "gradient"
 };
 
 static int find_card(void)
@@ -124,9 +136,10 @@ static int find_crtc(int fd, drmModeRes *res,
 	return 0;
 }
 
-static void fill_bars(uint32_t *buf, unsigned pitch, int width, int height)
+static void fill_pattern(uint32_t *buf, unsigned pitch,
+			 int width, int height, enum pattern_type pattern)
 {
-	static const uint32_t colors[] = {
+	static const uint32_t bars[] = {
 		0x00ffffff, 0x00ffff00, 0x0000ffff, 0x0000ff00,
 		0x00ff00ff, 0x00ff0000, 0x000000ff, 0x00000000
 	};
@@ -135,8 +148,47 @@ static void fill_bars(uint32_t *buf, unsigned pitch, int width, int height)
 	for (y = 0; y < height; y++) {
 		uint32_t *line = (uint32_t *)((char *)buf + y * pitch);
 
-		for (x = 0; x < width; x++)
-			line[x] = colors[x * 8 / width];
+		for (x = 0; x < width; x++) {
+			unsigned v;
+			uint32_t c;
+
+			switch (pattern) {
+			case PATTERN_BARS:
+				c = bars[x * 8 / width];
+				break;
+
+			case PATTERN_GRAY:
+				v = x * 255 / (width - 1);
+				c = (v << 16) | (v << 8) | v;
+				break;
+
+			case PATTERN_CHECKER:
+				c = ((x / 32) ^ (y / 32)) & 1 ?
+					0x00ffffff : 0x00000000;
+				break;
+
+			case PATTERN_GRID:
+				c = 0x00101010;
+				if (x % 64 == 0 || y % 64 == 0 ||
+				    x == width / 2 || y == height / 2 ||
+				    x == 0 || y == 0 ||
+				    x == width - 1 || y == height - 1)
+					c = 0x00ffffff;
+				break;
+
+			case PATTERN_GRADIENT:
+				c = ((x * 255 / (width - 1)) << 16) |
+				    ((y * 255 / (height - 1)) << 8) |
+				    ((x + y) * 255 / (width + height - 2));
+				break;
+
+			default:
+				c = 0;
+				break;
+			}
+
+			line[x] = c;
+		}
 	}
 }
 
@@ -160,11 +212,15 @@ int main(int argc, char **argv)
 	struct drm_mode_destroy_dumb destroy = { 0 };
 	drmModeModeInfo mode = { 0 };
 	const struct mode_def *def = NULL;
+	enum pattern_type pattern = PATTERN_BARS;
 	uint32_t conn_id;
 
-	if (argc != 2) {
-		fprintf(stderr, "Usage: %s <1080|720|480>p<60|50|30|25>\n",
-			argv[0]);
+	if (argc < 2 || argc > 3) {
+		fprintf(stderr, "Usage: %s <mode> [pattern]\n", argv[0]);
+		fprintf(stderr, "Modes: 1080p60 1080p50 1080p30 1080p25\n");
+		fprintf(stderr, "       720p60 720p50 720p30 720p25\n");
+		fprintf(stderr, "       480p60 480p50 480p30 480p25\n");
+		fprintf(stderr, "Patterns: bars gray checker grid gradient\n");
 		return 1;
 	}
 
@@ -180,6 +236,22 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	if (argc == 3) {
+		for (i = 0; i < (int)(sizeof(pattern_names) /
+				     sizeof(pattern_names[0])); i++) {
+			if (!strcmp(argv[2], pattern_names[i])) {
+				pattern = i;
+				break;
+			}
+		}
+
+		if (i == (int)(sizeof(pattern_names) /
+			       sizeof(pattern_names[0]))) {
+			fprintf(stderr, "Unknown pattern: %s\n", argv[2]);
+			return 1;
+		}
+	}
+
 	width = def->width;
 	height = def->height;
 
@@ -192,7 +264,7 @@ int main(int argc, char **argv)
 	mode.vsync_end = def->vsync_end;
 	mode.vtotal = def->vtotal;
 	mode.clock = def->clock;
-	mode.vrefresh = atoi(argv[1] + strlen(argv[1]) - 2);
+	mode.vrefresh = atoi(def->name + strlen(def->name) - 2);
 	mode.flags = def->flags;
 	mode.type = DRM_MODE_TYPE_USERDEF;
 	snprintf(mode.name, sizeof(mode.name), "%s", def->name);
@@ -298,14 +370,15 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	fill_bars(map, pitch, width, height);
+	fill_pattern(map, pitch, width, height, pattern);
 
 	if (drmModeAddFB(fd, width, height, 24, 32, pitch, handle, &fb)) {
 		perror("drmModeAddFB");
 		goto out;
 	}
 
-	printf("Testing %s on /dev/dri/card%d (%s)\n", mode.name, card, CONNECTOR);
+	printf("Testing %s (%s) on /dev/dri/card%d (%s)\n",
+	       mode.name, pattern_names[pattern], card, CONNECTOR);
 
 	if (drmModeSetCrtc(fd, crtc, fb, 0, 0, &conn_id, 1, &mode)) {
 		perror("drmModeSetCrtc");
