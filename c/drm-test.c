@@ -1,3 +1,4 @@
+
 #define _XOPEN_SOURCE 700
 
 #include <stdio.h>
@@ -16,8 +17,31 @@
 #include <drm.h>
 
 #define CONNECTOR	"DP-1"
-#define WIDTH		1920
-#define HEIGHT		1080
+
+struct mode_def {
+	const char *name;
+	int width, height, clock;
+	int hsync_start, hsync_end, htotal;
+	int vsync_start, vsync_end, vtotal;
+	uint32_t flags;
+};
+
+static const struct mode_def modes[] = {
+	{ "1080p60", 1920, 1080, 148500, 2008, 2052, 2200, 1084, 1089, 1125, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "1080p50", 1920, 1080, 148500, 2448, 2492, 2640, 1084, 1089, 1125, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "1080p30", 1920, 1080,  74250, 2008, 2052, 2200, 1084, 1089, 1125, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "1080p25", 1920, 1080,  74250, 2448, 2492, 2640, 1084, 1089, 1125, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+
+	{ "720p60",  1280,  720,  74250, 1390, 1430, 1650,  725,  730,  750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "720p50",  1280,  720,  74250, 1720, 1760, 1980,  725,  730,  750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "720p30",  1280,  720,  37125, 1390, 1430, 1650,  725,  730,  750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+	{ "720p25",  1280,  720,  37125, 1720, 1760, 1980,  725,  730,  750, DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC },
+
+	{ "480p60",   720,  480,  27000,  736,  798,  858,  489,  495,  525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
+	{ "480p50",   720,  480,  22500,  736,  798,  858,  489,  495,  525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
+	{ "480p30",   720,  480,  13500,  736,  798,  858,  489,  495,  525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
+	{ "480p25",   720,  480,  11250,  736,  798,  858,  489,  495,  525, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC },
+};
 
 static int find_card(void)
 {
@@ -72,7 +96,6 @@ static int find_crtc(int fd, drmModeRes *res,
 	drmModeEncoder *enc;
 	int i, j;
 
-	/* Prefer the currently active encoder. */
 	if (conn->encoder_id) {
 		enc = drmModeGetEncoder(fd, conn->encoder_id);
 		if (enc && enc->crtc_id) {
@@ -83,7 +106,6 @@ static int find_crtc(int fd, drmModeRes *res,
 			drmModeFreeEncoder(enc);
 	}
 
-	/* Otherwise, find any compatible CRTC. */
 	for (i = 0; i < conn->count_encoders; i++) {
 		enc = drmModeGetEncoder(fd, conn->encoders[i]);
 		if (!enc)
@@ -102,7 +124,7 @@ static int find_crtc(int fd, drmModeRes *res,
 	return 0;
 }
 
-static void fill_bars(uint32_t *buf, unsigned pitch)
+static void fill_bars(uint32_t *buf, unsigned pitch, int width, int height)
 {
 	static const uint32_t colors[] = {
 		0x00ffffff, 0x00ffff00, 0x0000ffff, 0x0000ff00,
@@ -110,11 +132,11 @@ static void fill_bars(uint32_t *buf, unsigned pitch)
 	};
 	int x, y;
 
-	for (y = 0; y < HEIGHT; y++) {
+	for (y = 0; y < height; y++) {
 		uint32_t *line = (uint32_t *)((char *)buf + y * pitch);
 
-		for (x = 0; x < WIDTH; x++)
-			line[x] = colors[x * 8 / WIDTH];
+		for (x = 0; x < width; x++)
+			line[x] = colors[x * 8 / width];
 	}
 }
 
@@ -122,7 +144,7 @@ int main(int argc, char **argv)
 {
 	int fd = -1, card, crtc, ret = 1;
 	int master = 0, crtc_set = 0;
-	int width, height;
+	int i, width, height;
 	unsigned int handle = 0, pitch = 0;
 	uint64_t size = 0;
 	uint32_t fb = 0;
@@ -137,30 +159,43 @@ int main(int argc, char **argv)
 	struct drm_mode_map_dumb map_dumb = { 0 };
 	struct drm_mode_destroy_dumb destroy = { 0 };
 	drmModeModeInfo mode = { 0 };
+	const struct mode_def *def = NULL;
 	uint32_t conn_id;
 
-	if (argc != 2 || (strcmp(argv[1], "25") && strcmp(argv[1], "30"))) {
-		fprintf(stderr, "Usage: %s 25|30\n", argv[0]);
+	if (argc != 2) {
+		fprintf(stderr, "Usage: %s <1080|720|480>p<60|50|30|25>\n",
+			argv[0]);
 		return 1;
 	}
 
-	width = WIDTH;
-	height = HEIGHT;
+	for (i = 0; i < (int)(sizeof(modes) / sizeof(modes[0])); i++) {
+		if (!strcmp(argv[1], modes[i].name)) {
+			def = &modes[i];
+			break;
+		}
+	}
 
-	/* CTA-861 1080p25 / 1080p30 timings. */
+	if (!def) {
+		fprintf(stderr, "Unsupported mode: %s\n", argv[1]);
+		return 1;
+	}
+
+	width = def->width;
+	height = def->height;
+
 	mode.hdisplay = width;
-	mode.hsync_start = width + (atoi(argv[1]) == 25 ? 528 : 88);
-	mode.hsync_end = mode.hsync_start + 44;
-	mode.htotal = mode.hsync_end + (atoi(argv[1]) == 25 ? 148 : 148);
+	mode.hsync_start = def->hsync_start;
+	mode.hsync_end = def->hsync_end;
+	mode.htotal = def->htotal;
 	mode.vdisplay = height;
-	mode.vsync_start = height + 4;
-	mode.vsync_end = mode.vsync_start + 5;
-	mode.vtotal = 1125;
-	mode.clock = 74250;
-	mode.vrefresh = atoi(argv[1]);
-	mode.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
+	mode.vsync_start = def->vsync_start;
+	mode.vsync_end = def->vsync_end;
+	mode.vtotal = def->vtotal;
+	mode.clock = def->clock;
+	mode.vrefresh = atoi(argv[1] + strlen(argv[1]) - 2);
+	mode.flags = def->flags;
 	mode.type = DRM_MODE_TYPE_USERDEF;
-	snprintf(mode.name, sizeof(mode.name), "1920x1080p%d", mode.vrefresh);
+	snprintf(mode.name, sizeof(mode.name), "%s", def->name);
 
 	card = find_card();
 	if (card < 0) {
@@ -213,13 +248,12 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	/* Remember all connectors currently attached to this CRTC. */
 	old_connectors = calloc(res->count_connectors + 1,
 				sizeof(*old_connectors));
 	if (!old_connectors)
 		goto out;
 
-	for (int i = 0; i < res->count_connectors; i++) {
+	for (i = 0; i < res->count_connectors; i++) {
 		drmModeConnector *c = drmModeGetConnector(fd, res->connectors[i]);
 		drmModeEncoder *e;
 
@@ -238,7 +272,6 @@ int main(int argc, char **argv)
 	if (!old_connector_count)
 		old_connectors[old_connector_count++] = conn_id;
 
-	/* Allocate a dumb framebuffer. */
 	create.width = width;
 	create.height = height;
 	create.bpp = 32;
@@ -265,14 +298,14 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	fill_bars(map, pitch);
+	fill_bars(map, pitch, width, height);
 
 	if (drmModeAddFB(fd, width, height, 24, 32, pitch, handle, &fb)) {
 		perror("drmModeAddFB");
 		goto out;
 	}
 
-	printf("Testing %s on /dev/dri/card%d\n", mode.name, card);
+	printf("Testing %s on /dev/dri/card%d (%s)\n", mode.name, card, CONNECTOR);
 
 	if (drmModeSetCrtc(fd, crtc, fb, 0, 0, &conn_id, 1, &mode)) {
 		perror("drmModeSetCrtc");
@@ -293,9 +326,8 @@ out:
 					   old_connectors, old_connector_count,
 					   &old->mode))
 				perror("restore CRTC");
-		} else {
-			if (drmModeSetCrtc(fd, crtc, 0, 0, 0, NULL, 0, NULL))
-				perror("disable CRTC");
+		} else if (drmModeSetCrtc(fd, crtc, 0, 0, 0, NULL, 0, NULL)) {
+			perror("disable CRTC");
 		}
 	}
 
