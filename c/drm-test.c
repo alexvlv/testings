@@ -1,3 +1,4 @@
+// gcc -Wall -Wextra -O2 drm-test.c -o drm-test $(pkg-config --cflags --libs libdrm)
 
 #define _XOPEN_SOURCE 700
 
@@ -17,6 +18,8 @@
 #include <drm.h>
 
 #define CONNECTOR	"DP-1"
+#define DEFAULT_MODE	"720p60"
+#define DEFAULT_PATTERN	0
 
 struct mode_def {
 	const char *name;
@@ -55,6 +58,66 @@ static const char *pattern_names[] = {
 	"bars", "gray", "checker", "grid", "gradient"
 };
 
+static void print_version(void)
+{
+	fprintf(stderr, "Monitor mode tester [" __FILE__ "] built on "
+		__DATE__ " " __TIME__ "\n");
+}
+
+static void print_help(const char *prog)
+{
+	print_version();
+
+	printf("\nUsage: %s [-m mode] [-p pattern] [-h] [-v]\n\n", prog);
+	printf("Options:\n");
+	printf("  -m mode     Video mode (default: %s)\n", DEFAULT_MODE);
+	printf("  -p pattern  Pattern name or index (default: %s)\n",
+	       pattern_names[DEFAULT_PATTERN]);
+	printf("  -h          Show version and help\n");
+	printf("  -v          Show version\n\n");
+
+	printf("Modes:\n");
+	for (int i = 0; i < (int)(sizeof(modes) / sizeof(modes[0])); i++)
+		printf("  %s\n", modes[i].name);
+
+	printf("\nPatterns:\n");
+	for (int i = 0; i < (int)(sizeof(pattern_names) /
+				  sizeof(pattern_names[0])); i++)
+		printf("  %d  %s\n", i, pattern_names[i]);
+}
+
+static const struct mode_def *find_mode(const char *name)
+{
+	for (int i = 0; i < (int)(sizeof(modes) / sizeof(modes[0])); i++)
+		if (!strcmp(name, modes[i].name))
+			return &modes[i];
+
+	return NULL;
+}
+
+static int parse_pattern(const char *arg, enum pattern_type *pattern)
+{
+	char *end;
+	long index;
+
+	for (int i = 0; i < (int)(sizeof(pattern_names) /
+				  sizeof(pattern_names[0])); i++) {
+		if (!strcmp(arg, pattern_names[i])) {
+			*pattern = i;
+			return 0;
+		}
+	}
+
+	index = strtol(arg, &end, 10);
+	if (*arg && !*end && index >= 0 &&
+	    index < (long)(sizeof(pattern_names) / sizeof(pattern_names[0]))) {
+		*pattern = index;
+		return 0;
+	}
+
+	return -1;
+}
+
 static int find_card(void)
 {
 	glob_t g;
@@ -78,13 +141,12 @@ static drmModeConnector *find_connector(int fd)
 {
 	drmModeRes *res;
 	drmModeConnector *conn = NULL;
-	int i;
 
 	res = drmModeGetResources(fd);
 	if (!res)
 		return NULL;
 
-	for (i = 0; i < res->count_connectors; i++) {
+	for (int i = 0; i < res->count_connectors; i++) {
 		conn = drmModeGetConnector(fd, res->connectors[i]);
 		if (!conn)
 			continue;
@@ -106,7 +168,6 @@ static int find_crtc(int fd, drmModeRes *res,
 		     drmModeConnector *conn, drmModeEncoder **enc_out)
 {
 	drmModeEncoder *enc;
-	int i, j;
 
 	if (conn->encoder_id) {
 		enc = drmModeGetEncoder(fd, conn->encoder_id);
@@ -118,12 +179,12 @@ static int find_crtc(int fd, drmModeRes *res,
 			drmModeFreeEncoder(enc);
 	}
 
-	for (i = 0; i < conn->count_encoders; i++) {
+	for (int i = 0; i < conn->count_encoders; i++) {
 		enc = drmModeGetEncoder(fd, conn->encoders[i]);
 		if (!enc)
 			continue;
 
-		for (j = 0; j < res->count_crtcs; j++) {
+		for (int j = 0; j < res->count_crtcs; j++) {
 			if (enc->possible_crtcs & (1 << j)) {
 				*enc_out = enc;
 				return res->crtcs[j];
@@ -143,12 +204,11 @@ static void fill_pattern(uint32_t *buf, unsigned pitch,
 		0x00ffffff, 0x00ffff00, 0x0000ffff, 0x0000ff00,
 		0x00ff00ff, 0x00ff0000, 0x000000ff, 0x00000000
 	};
-	int x, y;
 
-	for (y = 0; y < height; y++) {
+	for (int y = 0; y < height; y++) {
 		uint32_t *line = (uint32_t *)((char *)buf + y * pitch);
 
-		for (x = 0; x < width; x++) {
+		for (int x = 0; x < width; x++) {
 			unsigned v;
 			uint32_t c;
 
@@ -196,7 +256,7 @@ int main(int argc, char **argv)
 {
 	int fd = -1, card, crtc, ret = 1;
 	int master = 0, crtc_set = 0;
-	int i, width, height;
+	int width, height, old_connector_count = 0;
 	unsigned int handle = 0, pitch = 0;
 	uint64_t size = 0;
 	uint32_t fb = 0;
@@ -206,50 +266,49 @@ int main(int argc, char **argv)
 	drmModeEncoder *enc = NULL;
 	drmModeCrtc *old = NULL;
 	uint32_t *old_connectors = NULL;
-	int old_connector_count = 0;
 	struct drm_mode_create_dumb create = { 0 };
 	struct drm_mode_map_dumb map_dumb = { 0 };
 	struct drm_mode_destroy_dumb destroy = { 0 };
 	drmModeModeInfo mode = { 0 };
-	const struct mode_def *def = NULL;
-	enum pattern_type pattern = PATTERN_BARS;
+	const struct mode_def *def = find_mode(DEFAULT_MODE);
+	enum pattern_type pattern = DEFAULT_PATTERN;
+	const char *mode_name = DEFAULT_MODE;
 	uint32_t conn_id;
+	int opt;
 
-	if (argc < 2 || argc > 3) {
-		fprintf(stderr, "Usage: %s <mode> [pattern]\n", argv[0]);
-		fprintf(stderr, "Modes: 1080p60 1080p50 1080p30 1080p25\n");
-		fprintf(stderr, "       720p60 720p50 720p30 720p25\n");
-		fprintf(stderr, "       480p60 480p50 480p30 480p25\n");
-		fprintf(stderr, "Patterns: bars gray checker grid gradient\n");
-		return 1;
-	}
-
-	for (i = 0; i < (int)(sizeof(modes) / sizeof(modes[0])); i++) {
-		if (!strcmp(argv[1], modes[i].name)) {
-			def = &modes[i];
+	while ((opt = getopt(argc, argv, "m:p:hv")) != -1) {
+		switch (opt) {
+		case 'm':
+			mode_name = optarg;
 			break;
-		}
-	}
-
-	if (!def) {
-		fprintf(stderr, "Unsupported mode: %s\n", argv[1]);
-		return 1;
-	}
-
-	if (argc == 3) {
-		for (i = 0; i < (int)(sizeof(pattern_names) /
-				     sizeof(pattern_names[0])); i++) {
-			if (!strcmp(argv[2], pattern_names[i])) {
-				pattern = i;
-				break;
+		case 'p':
+			if (parse_pattern(optarg, &pattern)) {
+				fprintf(stderr, "Unknown pattern: %s\n", optarg);
+				return 1;
 			}
-		}
-
-		if (i == (int)(sizeof(pattern_names) /
-			       sizeof(pattern_names[0]))) {
-			fprintf(stderr, "Unknown pattern: %s\n", argv[2]);
+			break;
+		case 'h':
+			print_help(argv[0]);
+			return 0;
+		case 'v':
+			print_version();
+			return 0;
+		default:
+			fprintf(stderr, "Use -h for help.\n");
 			return 1;
 		}
+	}
+
+	if (optind != argc) {
+		fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
+		fprintf(stderr, "Use -h for help.\n");
+		return 1;
+	}
+
+	def = find_mode(mode_name);
+	if (!def) {
+		fprintf(stderr, "Unsupported mode: %s\n", mode_name);
+		return 1;
 	}
 
 	width = def->width;
@@ -325,7 +384,7 @@ int main(int argc, char **argv)
 	if (!old_connectors)
 		goto out;
 
-	for (i = 0; i < res->count_connectors; i++) {
+	for (int i = 0; i < res->count_connectors; i++) {
 		drmModeConnector *c = drmModeGetConnector(fd, res->connectors[i]);
 		drmModeEncoder *e;
 
