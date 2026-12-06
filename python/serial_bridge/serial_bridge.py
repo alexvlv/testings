@@ -15,7 +15,7 @@ import serial
 
 BASE_PORT = 2000
 BAUDRATE = 115200
-
+GIT_VERSION = '$Format:%cd %cn %h %D$'.replace('%', '%%')
 
 class Bridge:
 	def __init__(self, port):
@@ -128,6 +128,7 @@ def main():
 						help="serial device path (e.g. /dev/ttyUSB0 or /dev/serial/enlin)")
 	parser.add_argument("-p", metavar="PORT", type=int,
 						help="TCP listen port (default: 2000 + ttyUSB number)")
+	parser.add_argument('-v', '--version', action='version',  version='%(prog)s GIT Rev.: ' + GIT_VERSION)
 	args = parser.parse_args()
 
 	try:
