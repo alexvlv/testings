@@ -16,6 +16,7 @@ import serial
 BASE_PORT = 2000
 BAUDRATE = 115200
 GIT_VERSION = '$Format:%cd %cn %h %D$'.replace('%', '%%')
+version='GIT Rev.: ' + GIT_VERSION
 
 class Bridge:
 	def __init__(self, port):
@@ -144,6 +145,7 @@ def main():
 	except (ValueError, serial.SerialException, OSError) as exc:
 		parser.error(str(exc))
 
+	print(version)
 	bridge = Bridge(port)
 	server = None
 	reader = threading.Thread(target=bridge.serial_reader, daemon=True)
