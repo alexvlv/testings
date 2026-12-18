@@ -92,6 +92,12 @@ class Client:
         self.state = 0
         self.command = None
         self.opt_state = {}  # option -> last reply sent ('do'/'dont'/'will'/'wont')
+        # Subnegotiation being received (option byte + un-escaped data).
+        self.subneg_opt = None
+        self.subneg_data = bytearray()
+        # Our LINEMODE mode. 0 = EDIT bit clear => char-at-a-time; the
+        # console does the line editing and echoing.
+        self.lm_mode = 0
 
     def send_raw(self, data):
         with self.send_lock:
@@ -157,6 +163,32 @@ class Client:
             return  # already in that state, do not repeat
         self.send_cmd(reply, option)
 
+    # LINEMODE MODE subcommand code and MODE_ACK bit (RFC 1184 sec. 1).
+    LM_MODE_SUBCMD = 1
+    LM_MODE_ACK = 4
+
+    def handle_subneg(self, option, data):
+        # Dispatch a completed subnegotiation. data holds the bytes between
+        # IAC SB <option> and IAC SE, with escaped 0xFF already un-escaped.
+        if (option == LINEMODE and len(data) >= 2
+                and data[0] == self.LM_MODE_SUBCMD):
+            self.handle_linemode_mode(data[1])
+
+    def handle_linemode_mode(self, mask):
+        # RFC 1184 sec. 2.2: the server initiates mode changes and the
+        # client confirms them. We want MODE 0 (EDIT bit clear =>
+        # char-at-a-time; the console does the editing and echoing). A MODE
+        # carrying MODE_ACK is a confirmation and gets no reply. A MODE
+        # without MODE_ACK that differs from our mode is a request: answer
+        # it by asserting our mode with MODE_ACK, so the client cannot sit
+        # in EDIT-set line-editing mode (which buffers whole lines and is
+        # what SecureCRT does when our MODE 0 is not answered).
+        if mask & self.LM_MODE_ACK:
+            return
+        if mask != self.lm_mode:
+            self.send_subneg(LINEMODE, bytes((self.LM_MODE_SUBCMD,
+                                              self.lm_mode | self.LM_MODE_ACK)))
+
     def receive(self, data):
         result = bytearray()
 
@@ -175,6 +207,8 @@ class Client:
                     self.command = byte
                     self.state = 2
                 elif byte == SB:
+                    self.subneg_opt = None
+                    self.subneg_data = bytearray()
                     self.state = 3
                 else:
                     self.state = 0
@@ -183,18 +217,26 @@ class Client:
                 self.negotiate(self.command, byte)
                 self.state = 0
 
-            elif self.state == 3:  # Subnegotiation
+            elif self.state == 3:  # Subnegotiation: option byte
+                self.subneg_opt = byte
+                self.state = 5
+
+            elif self.state == 5:  # Subnegotiation: data
                 if byte == IAC:
                     self.state = 4
+                else:
+                    self.subneg_data.append(byte)
 
             elif self.state == 4:  # Subnegotiation IAC
                 if byte == SE:
+                    self.handle_subneg(self.subneg_opt, bytes(self.subneg_data))
                     self.state = 0
                 else:
                     # IAC here is an escaped 0xFF data byte inside the
-                    # subnegotiation; any other command byte means the
-                    # subnegotiation is broken, resync after it
-                    self.state = 3
+                    # subnegotiation (IAC IAC); a non-SE byte is treated
+                    # the same way so a malformed subneg cannot desync us.
+                    self.subneg_data.append(IAC)
+                    self.state = 5
 
         return bytes(result)
 
