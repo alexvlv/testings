@@ -21,6 +21,12 @@ BAUDRATE = 115200
 GIT_VERSION = '$Format:%cd %cn %h %D$'.replace('%', '%%')
 version='GIT Rev.: ' + GIT_VERSION
 
+IAC = 255
+DONT, DO, WONT, WILL, SB, SE = 254, 253, 252, 251, 250, 240
+BINARY, ECHO, SGA, NAWS, LINEMODE = 0, 1, 3, 31, 34
+LM_MODE = 1
+
+
 class Bridge:
     def __init__(self, port):
         self.port = port
@@ -43,10 +49,12 @@ class Bridge:
 
         for client in clients:
             try:
-                with client.send_lock:
-                    client.request.sendall(data)
+                client.send_data(data)
             except OSError:
-                client.request.shutdown(socket.SHUT_RDWR)
+                try:
+                    client.request.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
                 client.request.close()
 
     def serial_reader(self):
@@ -74,6 +82,85 @@ class Client:
     def __init__(self, request):
         self.request = request
         self.send_lock = threading.Lock()
+        self.telnet = False
+        self.negotiated = False
+        self.state = 0
+        self.command = None
+
+    def send_raw(self, data):
+        with self.send_lock:
+            self.request.sendall(data)
+
+    def send_data(self, data):
+        if self.telnet:
+            data = data.replace(b'\xff', b'\xff\xff')
+        self.send_raw(data)
+
+    def negotiate(self, command, option):
+        if command == WILL:
+            reply = DO if option in (BINARY, SGA, NAWS, LINEMODE) else DONT
+        elif command == DO:
+            reply = WILL if option in (BINARY, ECHO, SGA) else WONT
+        elif command == DONT:
+            if option in (BINARY, ECHO, SGA):
+                reply = WONT
+            else:
+                return
+        else:
+            return
+
+        self.send_raw(bytes((IAC, reply, option)))
+        if command == WILL and option == LINEMODE:
+            self.send_raw(bytes((IAC, SB, LINEMODE, LM_MODE, 0, IAC, SE)))
+
+    def receive(self, data):
+        result = bytearray()
+
+        for byte in data:
+            if self.state == 0:  # Data
+                if byte == IAC:
+                    self.telnet = True
+                    if not self.negotiated:
+                        self.negotiated = True
+                        self.send_raw(bytes((
+                            IAC, WILL, ECHO,
+                            IAC, WILL, SGA,
+                            IAC, WILL, BINARY,
+                            IAC, DO, BINARY,
+                            IAC, DO, NAWS,
+                            IAC, DO, LINEMODE
+                        )))
+                    self.state = 1
+                else:
+                    result.append(byte)
+
+            elif self.state == 1:  # IAC
+                if byte == IAC:
+                    result.append(IAC)
+                    self.state = 0
+                elif byte in (WILL, WONT, DO, DONT):
+                    self.command = byte
+                    self.state = 2
+                elif byte == SB:
+                    self.state = 3
+                else:
+                    self.state = 0
+
+            elif self.state == 2:  # Negotiation option
+                self.negotiate(self.command, byte)
+                self.state = 0
+
+            elif self.state == 3:  # Subnegotiation
+                if byte == IAC:
+                    self.state = 4
+
+            elif self.state == 4:  # Subnegotiation IAC
+                if byte == SE:
+                    self.state = 0
+                elif byte != IAC:
+                    self.state = 3
+
+        return bytes(result)
 
 
 class TCPHandler(socketserver.BaseRequestHandler):
@@ -92,7 +179,9 @@ class TCPHandler(socketserver.BaseRequestHandler):
                     continue
                 if not data:
                     break
-                bridge.client_data(client, data)
+                data = client.receive(data)
+                if data:
+                    bridge.client_data(client, data)
         except OSError:
             pass
         finally:
