@@ -57,11 +57,29 @@ class Bridge:
                 client.request.close()
 
     def serial_reader(self):
+        # DSR query the console shell emits after each prompt. A terminal
+        # answering it with a cursor position report followed by CRLF makes
+        # the shell run an empty command and print a new prompt, which
+        # triggers another query: an endless loop. The bridge swallows the
+        # query so the terminal never sees it.
+        dsr_query = b'\x1b[6n'
+        pending = b''  # tail of the previous read that may start a query
         while not self.stop_event.is_set():
             try:
                 data = self.port.read(4096)
-                if data:
-                    self.broadcast(data)
+                if not data:
+                    continue
+                buf = (pending + data).replace(dsr_query, b'')
+                # Hold back a trailing partial query (the sequence could be
+                # split across reads); it is completed by the next read.
+                pending = b''
+                for n in (3, 2, 1):
+                    if len(buf) >= n and dsr_query.startswith(buf[-n:]):
+                        pending = buf[-n:]
+                        buf = buf[:-n]
+                        break
+                if buf:
+                    self.broadcast(buf)
             except (serial.SerialException, OSError) as exc:
                 print(f"Serial read error: {exc}", file=sys.stderr)
                 self.stop_event.set()
@@ -129,6 +147,9 @@ class Client:
         # - DO LINEMODE: the client must stop doing local line editing and
         #   send characters one at a time, so the console sees and echoes
         #   each keystroke immediately.
+        # Clients that refuse LINEMODE with WONT (e.g. SecureCRT) keep
+        # buffering whole lines; negotiate() then retracts WILL ECHO so the
+        # client does local echo instead and typing is still visible.
         for command, option in ((WILL, ECHO), (DO, BINARY), (DO, LINEMODE)):
             self.send_cmd(command, option)
 
@@ -155,6 +176,16 @@ class Client:
             # "I won't do X": comply only if the bridge had asked for X
             if self.opt_state.get(option) != 'do':
                 return
+            if option == LINEMODE and self.opt_state.get(ECHO) == 'will':
+                # The client refuses LINEMODE, so it will keep doing local
+                # line editing and send only complete lines. The bridge
+                # cannot turn this into char-at-a-time, but it can at least
+                # give the user immediate feedback: retract the earlier
+                # WILL ECHO. Per RFC 1184, when the server has negotiated
+                # WONT ECHO the client is responsible for echoing, so the
+                # client re-enables its local echo and the user sees
+                # keystrokes while typing.
+                self.send_cmd(WONT, ECHO)
             reply, done = DONT, 'dont'
         else:
             return
@@ -344,3 +375,6 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+# https://www.ietf.org/rfc/rfc1184.txt
+
