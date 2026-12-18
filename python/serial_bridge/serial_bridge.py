@@ -23,8 +23,7 @@ version='GIT Rev.: ' + GIT_VERSION
 
 IAC = 255
 DONT, DO, WONT, WILL, SB, SE = 254, 253, 252, 251, 250, 240
-BINARY, ECHO, SGA, NAWS, LINEMODE = 0, 1, 3, 31, 34
-LM_MODE = 1
+BINARY, ECHO, SGA, LINEMODE = 0, 1, 3, 34
 
 
 class Bridge:
@@ -79,39 +78,84 @@ class Bridge:
 
 
 class Client:
+    # Telnet options accepted from the client. ECHO is accepted as WILL
+    # (the remote console does the echoing): answering WONT would re-enable
+    # the client's local echo and double every displayed character.
+    # LINEMODE is accepted so the client stops buffering whole lines locally
+    # and sends characters one at a time to the console.
+    WILL_ACCEPT = (BINARY, SGA, LINEMODE)
+    DO_ACCEPT = (BINARY, SGA, ECHO, LINEMODE)
+
     def __init__(self, request):
         self.request = request
         self.send_lock = threading.Lock()
-        self.telnet = False
-        self.negotiated = False
         self.state = 0
         self.command = None
+        self.opt_state = {}  # option -> last reply sent ('do'/'dont'/'will'/'wont')
 
     def send_raw(self, data):
         with self.send_lock:
             self.request.sendall(data)
 
+    def send_cmd(self, command, option):
+        self.opt_state[option] = {DO: 'do', DONT: 'dont',
+                                  WILL: 'will', WONT: 'wont'}[command]
+        self.send_raw(bytes((IAC, command, option)))
+
+    def send_subneg(self, option, data):
+        # IAC SB <option> <data> IAC SE; escape IAC bytes inside data
+        payload = (bytes((IAC, SB, option)) + data.replace(b'\xff', b'\xff\xff')
+                   + bytes((IAC, SE)))
+        self.send_raw(payload)
+
     def send_data(self, data):
-        if self.telnet:
-            data = data.replace(b'\xff', b'\xff\xff')
-        self.send_raw(data)
+        # Telnet connection: escape IAC bytes in the data stream
+        self.send_raw(data.replace(b'\xff', b'\xff\xff'))
+
+    def greet(self):
+        # Announce the bridge's options on connect. Passive telnet clients
+        # (e.g. GNU inetutils) never initiate negotiation themselves, so the
+        # server must do it:
+        # - WILL ECHO: the remote console echoes the data back, so the client
+        #   must disable its local echo, otherwise every character is
+        #   displayed twice.
+        # - DO BINARY: 8-bit transparent data transfer.
+        # - DO LINEMODE: the client must stop doing local line editing and
+        #   send characters one at a time, so the console sees and echoes
+        #   each keystroke immediately.
+        for command, option in ((WILL, ECHO), (DO, BINARY), (DO, LINEMODE)):
+            self.send_cmd(command, option)
 
     def negotiate(self, command, option):
         if command == WILL:
-            reply = DO if option in (BINARY, SGA, NAWS, LINEMODE) else DONT
+            accept = option in self.WILL_ACCEPT
+            reply, done = (DO, 'do') if accept else (DONT, 'dont')
+            if accept and option == LINEMODE:
+                # Client agreed to linemode. Send MODE 0 (EDIT bit off) so
+                # the client stops doing local line editing and sends
+                # characters one at a time; the console does the editing and
+                # echoing. MODE subcommand is 1, mask 0 is the RFC 1184
+                # section 3 default for a newly negotiated LINEMODE.
+                self.send_subneg(LINEMODE, bytes((1, 0)))
         elif command == DO:
-            reply = WILL if option in (BINARY, ECHO, SGA) else WONT
+            accept = option in self.DO_ACCEPT
+            reply, done = (WILL, 'will') if accept else (WONT, 'wont')
         elif command == DONT:
-            if option in (BINARY, ECHO, SGA):
-                reply = WONT
-            else:
+            # "stop doing X": comply only if the bridge was doing X
+            if self.opt_state.get(option) != 'will':
                 return
+            reply, done = WONT, 'wont'
+        elif command == WONT:
+            # "I won't do X": comply only if the bridge had asked for X
+            if self.opt_state.get(option) != 'do':
+                return
+            reply, done = DONT, 'dont'
         else:
             return
 
-        self.send_raw(bytes((IAC, reply, option)))
-        if command == WILL and option == LINEMODE:
-            self.send_raw(bytes((IAC, SB, LINEMODE, LM_MODE, 0, IAC, SE)))
+        if self.opt_state.get(option) == done:
+            return  # already in that state, do not repeat
+        self.send_cmd(reply, option)
 
     def receive(self, data):
         result = bytearray()
@@ -119,17 +163,6 @@ class Client:
         for byte in data:
             if self.state == 0:  # Data
                 if byte == IAC:
-                    self.telnet = True
-                    if not self.negotiated:
-                        self.negotiated = True
-                        self.send_raw(bytes((
-                            IAC, WILL, ECHO,
-                            IAC, WILL, SGA,
-                            IAC, WILL, BINARY,
-                            IAC, DO, BINARY,
-                            IAC, DO, NAWS,
-                            IAC, DO, LINEMODE
-                        )))
                     self.state = 1
                 else:
                     result.append(byte)
@@ -157,7 +190,10 @@ class Client:
             elif self.state == 4:  # Subnegotiation IAC
                 if byte == SE:
                     self.state = 0
-                elif byte != IAC:
+                else:
+                    # IAC here is an escaped 0xFF data byte inside the
+                    # subnegotiation; any other command byte means the
+                    # subnegotiation is broken, resync after it
                     self.state = 3
 
         return bytes(result)
@@ -172,6 +208,7 @@ class TCPHandler(socketserver.BaseRequestHandler):
         print(f"Client connected: {self.client_address[0]}:{self.client_address[1]}")
 
         try:
+            client.greet()
             while not bridge.stop_event.is_set():
                 try:
                     data = self.request.recv(4096)
