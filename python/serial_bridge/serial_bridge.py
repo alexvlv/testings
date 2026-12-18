@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
+
 # GIT Rev.: $Format:%cd %cn %h %D$
-# Created: 2026-12-06
+
+# sudo apt install python3-setproctitle
 
 import argparse
 import os
@@ -11,9 +13,10 @@ import sys
 import threading
 
 import serial
+from setproctitle import setproctitle
 
 
-BASE_PORT = 2000
+BASE_PORT = 5000
 BAUDRATE = 115200
 GIT_VERSION = '$Format:%cd %cn %h %D$'.replace('%', '%%')
 version='GIT Rev.: ' + GIT_VERSION
@@ -131,6 +134,7 @@ def main():
                         help="TCP listen port (default: 2000 + ttyUSB number)")
     parser.add_argument('-v', '--version', action='version',  version='%(prog)s GIT Rev.: ' + GIT_VERSION)
     args = parser.parse_args()
+    setproctitle(f"sb@{os.path.basename(args.s)}")
 
     try:
         listen_port = args.p if args.p is not None else default_port(args.s)
@@ -145,13 +149,14 @@ def main():
     except (ValueError, serial.SerialException, OSError) as exc:
         parser.error(str(exc))
 
-    print(version)
+    #print(version)
     bridge = Bridge(port)
     server = None
     reader = threading.Thread(target=bridge.serial_reader, daemon=True)
     try:
         # Bind to loopback: expose the serial console only to local clients.
-        server = TCPServer(("127.0.0.1", listen_port), bridge)
+        #server = TCPServer(("127.0.0.1", listen_port), bridge)
+        server = TCPServer(("0.0.0.0", listen_port), bridge)
         reader.start()
         print(f"{args.s}: {BAUDRATE} 8N1 -> TCP 127.0.0.1:{listen_port}")
         server.serve_forever(poll_interval=0.5)
