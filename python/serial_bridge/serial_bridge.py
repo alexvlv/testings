@@ -85,6 +85,14 @@ class Bridge:
                 self.stop_event.set()
 
     def client_data(self, client, data):
+        # Telnet clients send Enter as CR LF (NVT ASCII, RFC 854). The
+        # console's line discipline maps CR to NL (ICRNL), so the pair would
+        # reach the shell as two line terminators: the command runs, then an
+        # extra empty command prints a second prompt. Clients that send CR
+        # only (e.g. GNU telnet) are unaffected. Chunks are converted
+        # independently - a CR/LF pair split across two segments would slip
+        # through, but terminals send each line in a single segment.
+        data = data.replace(b'\r\n', b'\r')
         try:
             with self.write_lock:
                 count = self.port.write(data)
